@@ -4,7 +4,7 @@
  */
 
 import React, { useState, useRef, useEffect } from 'react';
-import { GoogleGenAI, Type } from "@google/genai";
+import { GoogleGenAI } from "@google/genai";
 import { 
   Sparkles, 
   Loader2, 
@@ -17,30 +17,67 @@ import {
   Image as ImageIcon, 
   ClipboardList, 
   Mail, 
-  Layout,
-  FileIcon
+  FileIcon,
+  KeyRound,
+  Eye,
+  EyeOff,
+  ExternalLink,
+  ShieldCheck,
+  Trash2,
+  X,
+  Download,
+  Share,
+  Check
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import html2canvas from 'html2canvas';
-import { jsPDF } from 'jspdf';
 
-// --- Gemini API Setup ---
-const getApiKey = () => {
-  // Check both possible names and ensure it's not a placeholder
-  const key = process.env.GEMINI_API || process.env.GEMINI_API_KEY;
-  if (!key || 
-      key === "MY_GEMINI_API" || 
-      key === "MY_GEMINI_API_KEY" || 
-      key === "undefined" || 
-      key === "null" ||
-      key.length < 10) {
+// --- Gemini API Setup (BYOK: User-Provided API Key) ---
+const API_KEY_STORAGE_KEY = 'cvkocu_gemini_api_key';
+const MODEL_NAME = "gemini-flash-latest";
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
+}
+
+const sanitizeApiKey = (raw?: string | null): string => {
+  const key = (raw || "").trim();
+  if (
+    !key ||
+    key === "MY_GEMINI_API" ||
+    key === "MY_GEMINI_API_KEY" ||
+    key === "undefined" ||
+    key === "null" ||
+    key.length < 10
+  ) {
     return "";
   }
   return key;
 };
 
-const ai = new GoogleGenAI({ apiKey: getApiKey() });
-const MODEL_NAME = "gemini-flash-latest";
+const getInitialApiKey = (): string => {
+  try {
+    const stored = sanitizeApiKey(window.localStorage.getItem(API_KEY_STORAGE_KEY));
+    if (stored) return stored;
+  } catch {
+    // Ignore storage access errors in restricted browsing modes
+  }
+  return sanitizeApiKey(process.env.GEMINI_API || process.env.GEMINI_API_KEY);
+};
+
+const createAiClient = (apiKey: string) => new GoogleGenAI({ apiKey: apiKey.trim() });
+
+const isApiKeyError = (err: any): boolean => {
+  const msg = String(err?.message || err || "").toLowerCase();
+  return (
+    msg.includes("api key") ||
+    msg.includes("api_key_invalid") ||
+    msg.includes("permission_denied") ||
+    msg.includes("unauthenticated") ||
+    msg.includes("401") ||
+    msg.includes("403")
+  );
+};
 
 const safeArray = (data: any) => Array.isArray(data) ? data : (typeof data === 'string' ? data.split(',').map(i => i.trim()) : (data ? [String(data)] : []));
 
@@ -77,6 +114,20 @@ export default function App() {
   }
 
   const [step, setStep] = useState('input');
+
+  // --- BYOK Gemini API Key State ---
+  const [apiKey, setApiKey] = useState<string>(() => getInitialApiKey());
+  const [isApiModalOpen, setIsApiModalOpen] = useState<boolean>(false);
+  const [apiKeyDraft, setApiKeyDraft] = useState<string>("");
+  const [showApiKey, setShowApiKey] = useState<boolean>(false);
+  const [apiKeyTestStatus, setApiKeyTestStatus] = useState<'idle' | 'testing' | 'valid' | 'invalid'>('idle');
+  const [apiKeyTestMessage, setApiKeyTestMessage] = useState<string>("");
+
+  // --- PWA Install State ---
+  const [deferredInstallPrompt, setDeferredInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+  const [isAppInstalled, setIsAppInstalled] = useState<boolean>(false);
+  const [isIosSafari, setIsIosSafari] = useState<boolean>(false);
+  const [showIosInstallModal, setShowIosInstallModal] = useState<boolean>(false);
   
   const [cvText, setCvText] = useState("");
   const [targetJob, setTargetJob] = useState("");
@@ -110,8 +161,118 @@ export default function App() {
       .ios-scroll { -webkit-overflow-scrolling: touch; }
     `;
     document.head.appendChild(style);
-    return () => document.head.removeChild(style);
+    return () => {
+      document.head.removeChild(style);
+    };
   }, []);
+
+  // PWA installability detection
+  useEffect(() => {
+    const isStandalone =
+      window.matchMedia('(display-mode: standalone)').matches ||
+      (window.navigator as any).standalone === true;
+    setIsAppInstalled(isStandalone);
+
+    const ua = window.navigator.userAgent;
+    const isIos = /iPad|iPhone|iPod/.test(ua);
+    const isSafari = /Safari/.test(ua) && !/CriOS|FxiOS|EdgiOS/.test(ua);
+    setIsIosSafari(isIos && isSafari && !isStandalone);
+
+    const onBeforeInstallPrompt = (e: Event) => {
+      e.preventDefault();
+      setDeferredInstallPrompt(e as BeforeInstallPromptEvent);
+    };
+    const onAppInstalled = () => {
+      setIsAppInstalled(true);
+      setDeferredInstallPrompt(null);
+    };
+
+    window.addEventListener('beforeinstallprompt', onBeforeInstallPrompt);
+    window.addEventListener('appinstalled', onAppInstalled);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', onBeforeInstallPrompt);
+      window.removeEventListener('appinstalled', onAppInstalled);
+    };
+  }, []);
+
+  const openApiModal = () => {
+    setApiKeyDraft(apiKey);
+    setShowApiKey(false);
+    setApiKeyTestStatus('idle');
+    setApiKeyTestMessage("");
+    setIsApiModalOpen(true);
+  };
+
+  const handleSaveApiKey = () => {
+    const cleaned = sanitizeApiKey(apiKeyDraft);
+    if (!cleaned) {
+      setApiKeyTestStatus('invalid');
+      setApiKeyTestMessage("Lütfen geçerli bir Gemini API anahtarı girin (genellikle 'AIza...' ile başlar).");
+      return;
+    }
+    try {
+      window.localStorage.setItem(API_KEY_STORAGE_KEY, cleaned);
+    } catch {
+      // Continue using in-memory state if localStorage is blocked
+    }
+    setApiKey(cleaned);
+    setError(null);
+    setIsApiModalOpen(false);
+  };
+
+  const handleClearApiKey = () => {
+    try {
+      window.localStorage.removeItem(API_KEY_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+    setApiKey("");
+    setApiKeyDraft("");
+    setApiKeyTestStatus('idle');
+    setApiKeyTestMessage("Kayıtlı API anahtarı bu cihazdan silindi.");
+  };
+
+  const handleTestApiKey = async () => {
+    const cleaned = sanitizeApiKey(apiKeyDraft);
+    if (!cleaned) {
+      setApiKeyTestStatus('invalid');
+      setApiKeyTestMessage("Test etmek için önce geçerli bir Gemini API anahtarı girin.");
+      return;
+    }
+    setApiKeyTestStatus('testing');
+    setApiKeyTestMessage("API anahtarı doğrulanıyor...");
+    try {
+      const client = createAiClient(cleaned);
+      await client.models.generateContent({
+        model: MODEL_NAME,
+        contents: "OK",
+        config: { maxOutputTokens: 4 },
+      });
+      setApiKeyTestStatus('valid');
+      setApiKeyTestMessage("Bağlantı başarılı! Anahtarınız çalışıyor.");
+    } catch (err: any) {
+      setApiKeyTestStatus('invalid');
+      setApiKeyTestMessage(
+        isApiKeyError(err)
+          ? "API anahtarı geçersiz veya yetkisiz. Lütfen Google AI Studio'dan kontrol edin."
+          : `Bağlantı hatası: ${err?.message || "Bilinmeyen hata"}`
+      );
+    }
+  };
+
+  const handleInstallPwa = async () => {
+    if (deferredInstallPrompt) {
+      await deferredInstallPrompt.prompt();
+      const choice = await deferredInstallPrompt.userChoice;
+      if (choice.outcome === 'accepted') {
+        setDeferredInstallPrompt(null);
+      }
+      return;
+    }
+    if (isIosSafari) {
+      setShowIosInstallModal(true);
+    }
+  };
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -144,6 +305,12 @@ export default function App() {
 
   // --- 1. AŞAMA YAPAY ZEKA: 50 SORULUK MÜLAKAT ---
   const handleGenerateQuestions = async () => {
+    const activeKey = sanitizeApiKey(apiKey);
+    if (!activeKey) {
+      setError("Devam etmek için kendi Gemini API anahtarınızı girmeniz gerekiyor.");
+      openApiModal();
+      return;
+    }
     if (!cvText.trim() && !pdfData) { setError("Lütfen işlem yapılacak bir CV yükleyin."); return; }
     setStep('generating_questions');
     setError(null);
@@ -176,10 +343,7 @@ export default function App() {
     if (pdfData) contents.push({ inlineData: { mimeType: pdfData.mimeType, data: pdfData.base64 } });
 
     try {
-      const apiKey = getApiKey();
-      if (!apiKey) {
-        throw new Error("Gemini API anahtarı bulunamadı. Lütfen AI Studio 'Secrets' panelinden GEMINI_API_KEY anahtarını kontrol edin.");
-      }
+      const ai = createAiClient(activeKey);
 
       const response = await ai.models.generateContent({
         model: MODEL_NAME,
@@ -208,7 +372,11 @@ export default function App() {
       setStep('questionnaire');
     } catch (err: any) {
       console.error("AI Error:", err);
-      setError(`Mülakat hazırlanırken hata oluştu: ${err.message || "Bilinmeyen hata"}`);
+      if (isApiKeyError(err)) {
+        setError("Gemini API anahtarınız geçersiz, süresi dolmuş veya yetkisiz görünüyor. Lütfen API anahtarınızı kontrol edin.");
+      } else {
+        setError(`Mülakat hazırlanırken hata oluştu: ${err.message || "Bilinmeyen hata"}`);
+      }
       setStep('input');
     }
   };
@@ -227,6 +395,13 @@ export default function App() {
 
   // --- 2. AŞAMA YAPAY ZEKA: CV İNŞASI & ÇEVİRİ & ÖN YAZI ---
   const handleAnalyzeAndBuild = async () => {
+    const activeKey = sanitizeApiKey(apiKey);
+    if (!activeKey) {
+      setError("Devam etmek için kendi Gemini API anahtarınızı girmeniz gerekiyor.");
+      openApiModal();
+      return;
+    }
+
     setStep('analyzing');
     setError(null);
 
@@ -302,6 +477,7 @@ export default function App() {
     if (pdfData) contents.push({ inlineData: { mimeType: pdfData.mimeType, data: pdfData.base64 } });
 
     try {
+      const ai = createAiClient(activeKey);
       const response = await ai.models.generateContent({
         model: MODEL_NAME,
         contents: [{ parts: contents }],
@@ -331,7 +507,11 @@ export default function App() {
       setStep('review');
     } catch (err: any) {
       console.error("AI Error:", err);
-      setError(`CV oluşturulurken bir hata oluştu: ${err.message || "Bilinmeyen hata"}`);
+      if (isApiKeyError(err)) {
+        setError("Gemini API anahtarınız geçersiz, süresi dolmuş veya yetkisiz görünüyor. Lütfen API anahtarınızı kontrol edin.");
+      } else {
+        setError(`CV oluşturulurken bir hata oluştu: ${err.message || "Bilinmeyen hata"}`);
+      }
       setStep('questionnaire');
     }
   };
@@ -1001,20 +1181,50 @@ export default function App() {
     );
   }
 
+  const canShowInstallButton = !isAppInstalled && (Boolean(deferredInstallPrompt) || isIosSafari);
+
   return (
     <div className="min-h-screen bg-slate-50 font-sans text-slate-800">
-      <header className="bg-white border-b border-slate-200 sticky top-0 z-10 shadow-sm">
-        <div className="max-w-6xl mx-auto px-4 py-4 flex justify-between items-center">
+      <header className="bg-white border-b border-slate-200 sticky top-0 z-20 shadow-sm">
+        <div className="max-w-6xl mx-auto px-4 py-3 flex flex-wrap justify-between items-center gap-3">
           <div className="flex items-center gap-3">
-            <div className="bg-blue-600 text-white p-2 rounded-lg"><Sparkles className="w-6 h-6"/></div>
-            <h1 className="text-xl font-bold hidden sm:block">Kariyer Koçu & CV Mülakatı</h1>
+            <div className="bg-blue-600 text-white p-2 rounded-lg"><Sparkles className="w-5 h-5 sm:w-6 sm:h-6"/></div>
+            <h1 className="text-lg sm:text-xl font-bold hidden md:block">Kariyer Koçu &amp; CV Mülakatı</h1>
           </div>
-          <div className="flex items-center gap-2 text-xs sm:text-sm font-medium">
+
+          <div className="flex items-center gap-1.5 sm:gap-2 text-xs sm:text-sm font-medium">
             <span className={`px-2 py-1 rounded-full ${step === 'input' ? 'bg-blue-100 text-blue-700' : 'text-slate-400'}`}>1. Yükle</span>
-            <ChevronRight className="w-4 h-4 text-slate-300" />
+            <ChevronRight className="w-3.5 h-3.5 text-slate-300" />
             <span className={`px-2 py-1 rounded-full ${(step === 'generating_questions' || step === 'questionnaire') ? 'bg-blue-100 text-blue-700' : 'text-slate-400'}`}>2. Mülakat</span>
-            <ChevronRight className="w-4 h-4 text-slate-300" />
+            <ChevronRight className="w-3.5 h-3.5 text-slate-300" />
             <span className={`px-2 py-1 rounded-full ${(step === 'analyzing' || step === 'ats_report' || step === 'review' || step === 'final') ? 'bg-blue-100 text-blue-700' : 'text-slate-400'}`}>3. Onayla</span>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {canShowInstallButton && (
+              <button
+                onClick={handleInstallPwa}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-bold bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 transition-colors cursor-pointer"
+                title="Uygulamayı Cihaza Yükle (PWA)"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Uygulamayı Yükle</span>
+                <span className="sm:hidden">Yükle</span>
+              </button>
+            )}
+
+            <button
+              onClick={openApiModal}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-bold border transition-colors cursor-pointer ${
+                apiKey
+                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                  : 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100'
+              }`}
+              title="Gemini API Anahtarı Ayarları"
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              <span>{apiKey ? 'API Bağlı' : 'API Anahtarı Gir'}</span>
+            </button>
           </div>
         </div>
       </header>
@@ -1029,10 +1239,40 @@ export default function App() {
               exit={{ opacity: 0, y: -20 }}
               className="max-w-2xl mx-auto space-y-6"
             >
-              <div className="text-center mb-8">
+              <div className="text-center mb-6">
                 <h2 className="text-3xl font-bold text-slate-900 mb-3">Mülakat ile CV'nizi Mükemmelleştirelim</h2>
                 <p className="text-slate-500">Robot, sektörünüze özel kapalı uçlu mülakat soruları hazırlayıp CV'nizi ve Ön Yazınızı detaylandıracak.</p>
               </div>
+
+              {!apiKey && (
+                <div className="bg-amber-50 border border-amber-200 rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm">
+                  <div className="flex items-start gap-3">
+                    <div className="bg-amber-100 text-amber-700 p-2.5 rounded-xl flex-shrink-0">
+                      <KeyRound className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <h3 className="font-bold text-amber-950 text-sm">Başlamak için Gemini API Anahtarınızı Girin</h3>
+                      <p className="text-xs text-amber-800 mt-1 leading-relaxed">
+                        Her kullanıcı kendi ücretsiz Google Gemini API anahtarıyla giriş yapar. Anahtarınız yalnızca bu cihazda saklanır.
+                      </p>
+                      <a
+                        href="https://aistudio.google.com/apikey"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-xs font-bold text-blue-700 hover:underline mt-2"
+                      >
+                        Google AI Studio'dan ücretsiz anahtar al <ExternalLink className="w-3 h-3" />
+                      </a>
+                    </div>
+                  </div>
+                  <button
+                    onClick={openApiModal}
+                    className="bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold px-4 py-2.5 rounded-xl shadow-sm transition-colors flex-shrink-0 cursor-pointer"
+                  >
+                    API Anahtarı Gir
+                  </button>
+                </div>
+              )}
 
               <div className="bg-white p-6 rounded-2xl shadow-sm border border-slate-200">
                 <div className="flex items-center gap-4 mb-6 p-4 bg-slate-50 rounded-xl border border-slate-200">
@@ -1059,8 +1299,29 @@ export default function App() {
                     <button onClick={() => setPdfData(null)} className="text-red-500 text-sm hover:underline font-medium">Kaldır</button>
                   </div>
                 )}
-                {error && <div className="mt-4 p-4 text-sm text-red-700 bg-red-50 rounded-xl flex items-start gap-3"><AlertTriangle className="w-5 h-5 flex-shrink-0" /> <p>{error}</p></div>}
-                <button onClick={handleGenerateQuestions} className="w-full mt-6 bg-blue-600 hover:bg-blue-700 text-white font-bold py-4 rounded-xl shadow-lg transition-transform active:scale-95 flex justify-center items-center gap-2">
+                {cvText.trim() && (
+                  <div className="flex items-center justify-between p-3 bg-emerald-50 rounded-lg mb-4 border border-emerald-100">
+                    <div className="flex items-center gap-2 text-emerald-700 text-sm font-medium"><FileText className="w-4 h-4"/> Metin CV yüklendi ({cvText.trim().length} karakter)</div>
+                    <button onClick={() => setCvText("")} className="text-red-500 text-sm hover:underline font-medium">Temizle</button>
+                  </div>
+                )}
+                {error && (
+                  <div className="mt-4 p-4 text-sm text-red-700 bg-red-50 border border-red-200 rounded-xl flex items-start justify-between gap-3">
+                    <div className="flex items-start gap-3">
+                      <AlertTriangle className="w-5 h-5 flex-shrink-0 mt-0.5" />
+                      <p>{error}</p>
+                    </div>
+                    {(!apiKey || error.toLowerCase().includes("api")) && (
+                      <button
+                        onClick={openApiModal}
+                        className="text-xs font-bold bg-red-600 text-white px-3 py-1.5 rounded-lg hover:bg-red-700 flex-shrink-0 cursor-pointer"
+                      >
+                        Anahtarı Düzenle
+                      </button>
+                    )}
+                  </div>
+                )}
+                <button onClick={handleGenerateQuestions} className="w-full mt-6 bg-blue-600 hover:bg-blue-700 text-white font-bold py-4 rounded-xl shadow-lg transition-transform active:scale-95 flex justify-center items-center gap-2 cursor-pointer">
                   <ClipboardList className="w-5 h-5" /> Sektörel Mülakatı Başlat
                 </button>
               </div>
@@ -1093,6 +1354,21 @@ export default function App() {
                 <h2 className="text-2xl font-bold mb-2 flex items-center gap-2"><ClipboardList className="w-7 h-7"/> CV Zenginleştirme Mülakatı</h2>
                 <p className="text-indigo-100 leading-relaxed">Aşağıdaki kapalı uçlu soruları geçmiş tecrübelerinize göre "Yaptım Evet" veya "Yapmadım Hayır" olarak işaretleyin ve hangi şirketlerde yaptığınızı seçin.</p>
               </div>
+
+              {error && (
+                <div className="mb-6 p-4 text-sm text-red-700 bg-red-50 border border-red-200 rounded-xl flex items-start justify-between gap-3">
+                  <div className="flex items-start gap-3">
+                    <AlertTriangle className="w-5 h-5 flex-shrink-0 mt-0.5" />
+                    <p>{error}</p>
+                  </div>
+                  <button
+                    onClick={openApiModal}
+                    className="text-xs font-bold bg-red-600 text-white px-3 py-1.5 rounded-lg hover:bg-red-700 flex-shrink-0 cursor-pointer"
+                  >
+                    API Anahtarını Düzenle
+                  </button>
+                </div>
+              )}
               
               <div className="space-y-4">
                 {interviewData.questions.map((q: any, idx: number) => {
@@ -1129,7 +1405,7 @@ export default function App() {
               </div>
               
               <div className="mt-10 mb-20 text-center border-t border-slate-200 pt-8">
-                <button onClick={handleAnalyzeAndBuild} className="bg-slate-900 hover:bg-slate-800 text-white text-lg font-bold py-4 px-12 rounded-xl shadow-xl transition-transform active:scale-95 flex items-center gap-2 mx-auto">
+                <button onClick={handleAnalyzeAndBuild} className="bg-slate-900 hover:bg-slate-800 text-white text-lg font-bold py-4 px-12 rounded-xl shadow-xl transition-transform active:scale-95 flex items-center gap-2 mx-auto cursor-pointer">
                   Mülakatı Bitir ve Analize Geç <ChevronRight className="w-5 h-5"/>
                 </button>
               </div>
@@ -1283,6 +1559,206 @@ export default function App() {
           )}
         </AnimatePresence>
       </main>
+
+      {/* Gemini API Anahtarı Modalı */}
+      <AnimatePresence>
+        {isApiModalOpen && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4"
+            onClick={() => setIsApiModalOpen(false)}
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95, y: 12 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.95, y: 12 }}
+              className="bg-white w-full max-w-lg rounded-2xl shadow-2xl border border-slate-200 overflow-hidden"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="px-6 py-4 bg-slate-900 text-white flex items-center justify-between">
+                <div className="flex items-center gap-2.5">
+                  <div className="p-2 bg-blue-600 rounded-lg">
+                    <KeyRound className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h3 className="font-bold text-base">Gemini API Anahtarı</h3>
+                    <p className="text-[11px] text-slate-300">Kendi anahtarınızla ücretsiz kullanın</p>
+                  </div>
+                </div>
+                <button
+                  onClick={() => setIsApiModalOpen(false)}
+                  className="text-slate-400 hover:text-white p-1 rounded-lg transition-colors cursor-pointer"
+                  aria-label="Kapat"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="p-6 space-y-5">
+                <div className="bg-blue-50 border border-blue-100 rounded-xl p-4 text-xs text-slate-700 space-y-2">
+                  <p className="font-bold text-blue-900">Nasıl ücretsiz anahtar alırsınız?</p>
+                  <ol className="list-decimal list-inside space-y-1 text-slate-600">
+                    <li>
+                      <a
+                        href="https://aistudio.google.com/apikey"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-blue-600 font-bold hover:underline inline-flex items-center gap-1"
+                      >
+                        Google AI Studio <ExternalLink className="w-3 h-3" />
+                      </a>{' '}
+                      sayfasına Google hesabınızla girin.
+                    </li>
+                    <li><strong>"Create API key"</strong> butonuna tıklayıp anahtarı kopyalayın.</li>
+                    <li>Aşağıdaki alana yapıştırıp <strong>Kaydet</strong>'e basın.</li>
+                  </ol>
+                </div>
+
+                <div>
+                  <label className="block text-sm font-bold text-slate-700 mb-2">
+                    Google Gemini API Key
+                  </label>
+                  <div className="relative">
+                    <input
+                      type={showApiKey ? 'text' : 'password'}
+                      value={apiKeyDraft}
+                      onChange={(e) => {
+                        setApiKeyDraft(e.target.value);
+                        if (apiKeyTestStatus !== 'idle') {
+                          setApiKeyTestStatus('idle');
+                          setApiKeyTestMessage("");
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') handleSaveApiKey();
+                      }}
+                      placeholder="AIzaSy..."
+                      autoComplete="off"
+                      spellCheck={false}
+                      className="w-full p-3 pr-11 bg-slate-50 border border-slate-300 rounded-xl text-sm font-mono focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowApiKey((prev) => !prev)}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-1 cursor-pointer"
+                      aria-label={showApiKey ? 'Gizle' : 'Göster'}
+                    >
+                      {showApiKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                {apiKeyTestMessage && (
+                  <div
+                    className={`p-3 rounded-xl text-xs font-medium flex items-start gap-2 ${
+                      apiKeyTestStatus === 'valid'
+                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                        : apiKeyTestStatus === 'invalid'
+                        ? 'bg-red-50 text-red-700 border border-red-200'
+                        : 'bg-slate-100 text-slate-600 border border-slate-200'
+                    }`}
+                  >
+                    {apiKeyTestStatus === 'testing' && <Loader2 className="w-4 h-4 animate-spin flex-shrink-0 mt-0.5" />}
+                    {apiKeyTestStatus === 'valid' && <Check className="w-4 h-4 flex-shrink-0 mt-0.5" />}
+                    {apiKeyTestStatus === 'invalid' && <AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5" />}
+                    <span>{apiKeyTestMessage}</span>
+                  </div>
+                )}
+
+                <div className="flex items-start gap-2.5 text-[11px] text-slate-500 bg-slate-50 p-3 rounded-xl border border-slate-200">
+                  <ShieldCheck className="w-4 h-4 text-emerald-600 flex-shrink-0 mt-0.5" />
+                  <span>
+                    Gizlilik: API anahtarınız yalnızca bu cihazın tarayıcı hafızasında (<code>localStorage</code>) saklanır. Hiçbir üçüncü parti sunucuya gönderilmez; istekler doğrudan tarayıcınızdan Google Gemini API'ye gider.
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+                  {apiKey ? (
+                    <button
+                      type="button"
+                      onClick={handleClearApiKey}
+                      className="flex items-center gap-1.5 px-3 py-2.5 rounded-xl text-xs font-bold text-red-600 hover:bg-red-50 border border-red-200 transition-colors cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" /> Anahtarı Sil
+                    </button>
+                  ) : (
+                    <div />
+                  )}
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleTestApiKey}
+                      disabled={apiKeyTestStatus === 'testing'}
+                      className="px-4 py-2.5 rounded-xl text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 transition-colors cursor-pointer"
+                    >
+                      {apiKeyTestStatus === 'testing' ? 'Test Ediliyor...' : 'Test Et'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleSaveApiKey}
+                      className="px-5 py-2.5 rounded-xl text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 shadow-sm transition-colors cursor-pointer"
+                    >
+                      Kaydet
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* iOS Safari Ana Ekrana Ekle (PWA) Bilgilendirme Modalı */}
+      <AnimatePresence>
+        {showIosInstallModal && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-4"
+            onClick={() => setShowIosInstallModal(false)}
+          >
+            <motion.div
+              initial={{ opacity: 0, y: 24 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: 24 }}
+              className="bg-white w-full max-w-md rounded-2xl shadow-2xl border border-slate-200 p-6 space-y-4"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between">
+                <h3 className="font-bold text-base text-slate-900">iPhone / iPad'e Yükle</h3>
+                <button
+                  onClick={() => setShowIosInstallModal(false)}
+                  className="text-slate-400 hover:text-slate-700 p-1 cursor-pointer"
+                  aria-label="Kapat"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+              <ol className="text-sm text-slate-600 space-y-3 list-decimal list-inside">
+                <li>
+                  Safari'nin alt menüsündeki <span className="inline-flex items-center gap-1 font-bold text-slate-800"><Share className="w-4 h-4 text-blue-600" /> Paylaş</span> simgesine dokunun.
+                </li>
+                <li>
+                  Açılan menüde aşağı kaydırıp <strong>"Ana Ekrana Ekle"</strong> seçeneğine dokunun.
+                </li>
+                <li>
+                  Sağ üstten <strong>"Ekle"</strong> diyerek uygulama gibi kullanın.
+                </li>
+              </ol>
+              <button
+                onClick={() => setShowIosInstallModal(false)}
+                className="w-full py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold text-sm rounded-xl cursor-pointer"
+              >
+                Anladım
+              </button>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }
